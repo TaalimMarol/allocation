@@ -40,9 +40,6 @@ function handleRequest_(request, method) {
     if (method === "GET" && action === "data") {
       return json_(getAllData_());
     }
-    if (method === "GET" && action === "data-compare") {
-      return json_(getAllData_());
-    }
     if (method === "GET" && action === "photos") {
       return json_(getTeacherPhotos_());
     }
@@ -50,7 +47,7 @@ function handleRequest_(request, method) {
       return json_(getDepartmentData_());
     }
     if (method === "POST" && action === "sync") {
-      return json_(syncRow_(request.rowNumber, request.newIts, request.newName));
+      return json_(syncRow_(request.rowNumber, request.newIts, request.newName, request.expect));
     }
     if (method === "POST" && action === "department-sync") {
       return json_(syncTeacherDepartments_(request.its, request.assignments));
@@ -59,7 +56,7 @@ function handleRequest_(request, method) {
       return json_(syncTeacherDaera_(request.its, request.rowNumbers, request.daera));
     }
     if (method === "POST" && action === "musaid-sync") {
-      return json_(syncMusaid_(request.rowNumbers, request.musaid));
+      return json_(syncMusaid_(request.rowNumbers, request.musaid, request.expect));
     }
     return json_({ error: "Unsupported action." }, 400);
   } catch (err) {
@@ -338,6 +335,7 @@ function syncTeacherDepartments_(its, assignments) {
   if (columns.responsibility === -1 && columns.deptResponsibilitiesMaster === -1) {
     throw new Error("Dept_Allocation is missing a responsibility column.");
   }
+  const responsibilityCol = columns.responsibility;
 
   const lastRow = sheet.getLastRow();
   const data = lastRow > 1
@@ -379,92 +377,101 @@ function syncTeacherDepartments_(its, assignments) {
       sheet.getRange(rowNumber, columns.department + 1).setValue(assignment.department);
       sheet.getRange(rowNumber, columns.departmentAr + 1).setValue(assignment.departmentAr);
       sheet.getRange(rowNumber, columns.designation + 1).setValue(assignment.designation);
-      if (columns.responsibility !== -1) {
-        sheet.getRange(rowNumber, columns.responsibility + 1).setValue(assignment.responsibility);
+      if (responsibilityCol !== -1) {
+        sheet.getRange(rowNumber, responsibilityCol + 1).setValue(assignment.responsibility);
       }
     } else if (matchingRows[i]) {
       sheet.getRange(rowNumber, columns.department + 1, 1, 1).clearContent();
       sheet.getRange(rowNumber, columns.departmentAr + 1, 1, 1).clearContent();
       sheet.getRange(rowNumber, columns.designation + 1, 1, 1).clearContent();
-      if (columns.responsibility !== -1) {
-        sheet.getRange(rowNumber, columns.responsibility + 1, 1, 1).clearContent();
+      if (responsibilityCol !== -1) {
+        sheet.getRange(rowNumber, responsibilityCol + 1, 1, 1).clearContent();
       }
     }
   }
   return { success: true };
 }
 
+// Saves a teacher's Daerat to their Teacher_Profile row (when they have one) and to their own
+// 1449Working rows (when the sheet has a Daerat column). Writing both keeps them in step, so clearing
+// the value also clears the old 1449Working value that the profile would otherwise fall back to.
 function syncTeacherDaera_(its, rowNumbers, daera) {
   const teacherIts = String(its || "").trim();
   if (!teacherIts) throw new Error("Teacher ITS is required.");
   const value = String(daera || "").trim();
+  const expectedIts = normaliseIts_(teacherIts);
+  const targets = [];
 
-  // Preferred: save the daera on the teacher's Teacher_Profile row
-  const profileSheet = getOptionalNamedSheet_(CONFIG.teacherProfileSheetName);
-  if (profileSheet) {
-    const pValues = profileSheet.getDataRange().getDisplayValues();
-    if (pValues.length > 1) {
-      const pIndex = buildColIdx_(pValues[0].map(function (h) { return String(h || "").trim(); }));
-      const pItsCol = findColumnIndex_(pIndex, [
-        "ITS", "Teacher ITS", "ITS Number", "ITS No", "ITS_No", "ITS ID", "ITS_ID",
-        "ITSID", "ItsID", "TeacherITS"
-      ]);
-      const pDaeraCol = findColumnIndex_(pIndex, [
-        "Daera", "Daerat", "Ustad_Daera", "Ustad Daera", "Daerat_Name", "Daerat Name"
-      ]);
-      if (pItsCol !== -1 && pDaeraCol !== -1) {
-        const expected = normaliseIts_(teacherIts);
-        for (let r = 1; r < pValues.length; r++) {
-          if (normaliseIts_(pValues[r][pItsCol]) === expected) {
-            profileSheet.getRange(r + 1, pDaeraCol + 1).setValue(value);
-            return { success: true, updatedRows: 1, target: "Teacher_Profile" };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const profileSheet = getOptionalNamedSheet_(CONFIG.teacherProfileSheetName);
+    if (profileSheet) {
+      const pValues = profileSheet.getDataRange().getDisplayValues();
+      if (pValues.length) {
+        const pIndex = buildColIdx_(pValues[0].map(function (h) { return String(h || "").trim(); }));
+        const pItsCol = findColumnIndex_(pIndex, [
+          "ITS", "Teacher ITS", "ITS Number", "ITS No", "ITS_No", "ITS ID", "ITS_ID",
+          "ITSID", "ItsID", "TeacherITS"
+        ]);
+        const pDaeraCol = findColumnIndex_(pIndex, [
+          "Daera", "Daerat", "Ustad_Daera", "Ustad Daera", "Daerat_Name", "Daerat Name"
+        ]);
+        if (pItsCol !== -1 && pDaeraCol !== -1) {
+          for (let r = 1; r < pValues.length; r++) {
+            if (normaliseIts_(pValues[r][pItsCol]) === expectedIts) {
+              profileSheet.getRange(r + 1, pDaeraCol + 1).setValue(value);
+              targets.push("Teacher_Profile");
+              break;
+            }
           }
         }
-        throw new Error("This teacher is not in Teacher_Profile.");
       }
     }
+
+    const uniqueRows = Array.from(new Set((Array.isArray(rowNumbers) ? rowNumbers : []).map(function (rowNumber) {
+      const number = Number(rowNumber);
+      if (!Number.isInteger(number) || number < 2) throw new Error("Invalid teacher sheet row.");
+      return number;
+    })));
+    if (uniqueRows.length) {
+      const sheet = getSheet_();
+      const lastColumn = sheet.getLastColumn();
+      if (!lastColumn) throw new Error("The workload sheet has no header row.");
+      const index = buildColIdx_(sheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0]);
+      const itsCol = findColumnIndex_(index, ["ITS", "Teacher ITS", "ITS Number"]);
+      const daeraCol = findColumnIndex_(index, [
+        "Ustad_Daera", "USTAD_DAERA", "ustad_daera", "ustadDaera",
+        "Ustad Daera", "Daera", "Daerat", "Daerat_Name", "Daerat Name"
+      ]);
+      if (itsCol === -1) throw new Error("The workload sheet is missing an ITS column.");
+      if (daeraCol !== -1) {
+        const lastRow = sheet.getLastRow();
+        uniqueRows.forEach(function (rowNumber) {
+          if (rowNumber > lastRow) throw new Error("A selected row is outside the workload sheet.");
+          const rowIts = sheet.getRange(rowNumber, itsCol + 1).getDisplayValue();
+          if (normaliseIts_(rowIts) !== expectedIts) {
+            throw new Error("A selected row does not belong to this teacher. Reload the page and try again.");
+          }
+        });
+        uniqueRows.forEach(function (rowNumber) {
+          sheet.getRange(rowNumber, daeraCol + 1).setValue(value);
+        });
+        targets.push(CONFIG.sheetName);
+      }
+    }
+  } finally {
+    lock.releaseLock();
   }
 
-  if (!Array.isArray(rowNumbers) || !rowNumbers.length) {
-    throw new Error("At least one teacher row is required.");
+  if (!targets.length) {
+    throw new Error("Nowhere to save the Daerat: the teacher is not in Teacher_Profile and has no " +
+      CONFIG.sheetName + " rows with a Daerat column.");
   }
-
-  const uniqueRows = Array.from(new Set(rowNumbers.map(function (rowNumber) {
-    const number = Number(rowNumber);
-    if (!Number.isInteger(number) || number < 2) {
-      throw new Error("Invalid teacher sheet row.");
-    }
-    return number;
-  })));
-  const sheet = getSheet_();
-  const lastColumn = sheet.getLastColumn();
-  if (!lastColumn) throw new Error("The workload sheet has no header row.");
-  const headers = sheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0];
-  const index = buildColIdx_(headers);
-  const itsCol = findColumnIndex_(index, ["ITS", "Teacher ITS", "ITS Number"]);
-  const daeraCol = findColumnIndex_(index, [
-    "Ustad_Daera", "USTAD_DAERA", "ustad_daera", "ustadDaera",
-    "Ustad Daera", "Daera", "Daerat", "Daerat_Name", "Daerat Name"
-  ]);
-  if (itsCol === -1) throw new Error("The workload sheet is missing an ITS column.");
-  if (daeraCol === -1) throw new Error("The workload sheet is missing a Daerat column.");
-  const lastRow = sheet.getLastRow();
-
-  const expectedIts = normaliseIts_(teacherIts);
-  uniqueRows.forEach(function (rowNumber) {
-    if (rowNumber > lastRow) throw new Error("A selected row is outside the workload sheet.");
-    const rowIts = sheet.getRange(rowNumber, itsCol + 1).getDisplayValue();
-    if (normaliseIts_(rowIts) !== expectedIts) {
-      throw new Error("A selected row does not belong to this teacher.");
-    }
-  });
-  uniqueRows.forEach(function (rowNumber) {
-    sheet.getRange(rowNumber, daeraCol + 1).setValue(String(daera || "").trim());
-  });
-  return { success: true, updatedRows: uniqueRows.length };
+  return { success: true, target: targets.join(" + ") };
 }
 
-function syncMusaid_(rowNumbers, musaid) {
+function syncMusaid_(rowNumbers, musaid, expect) {
   if (!Array.isArray(rowNumbers) || !rowNumbers.length) {
     throw new Error("At least one sheet row is required.");
   }
@@ -477,16 +484,25 @@ function syncMusaid_(rowNumbers, musaid) {
   const lastColumn = sheet.getLastColumn();
   if (!lastColumn) throw new Error("The workload sheet has no header row.");
   const headers = sheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0];
-  const musaidCol = findColumnIndex_(buildColIdx_(headers), ["Musaid", "Musanid"]);
+  const index = buildColIdx_(headers);
+  const musaidCol = findColumnIndex_(index, ["Musaid", "Musanid"]);
   if (musaidCol === -1) throw new Error("The workload sheet is missing a Musaid column.");
-  const lastRow = sheet.getLastRow();
   const value = String(musaid || "").trim();
-  uniqueRows.forEach(function (rowNumber) {
-    if (rowNumber > lastRow) throw new Error("A selected row is outside the workload sheet.");
-  });
-  uniqueRows.forEach(function (rowNumber) {
-    sheet.getRange(rowNumber, musaidCol + 1).setValue(value);
-  });
+  const expectations = expect && typeof expect === "object" ? expect : {};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const lastRow = sheet.getLastRow();
+    uniqueRows.forEach(function (rowNumber) {
+      if (rowNumber > lastRow) throw new Error("A selected row is outside the workload sheet.");
+      checkRowMatches_(sheet, index, rowNumber, expectations[rowNumber]);
+    });
+    uniqueRows.forEach(function (rowNumber) {
+      sheet.getRange(rowNumber, musaidCol + 1).setValue(value);
+    });
+  } finally {
+    lock.releaseLock();
+  }
   return { success: true, updatedRows: uniqueRows.length };
 }
 
@@ -531,18 +547,52 @@ function isEssayEligible_(bookName, classValue) {
   return false;
 }
 
-function syncRow_(rowNumber, newIts, newName) {
-  if (!Number.isInteger(Number(rowNumber)) || Number(rowNumber) < 2) {
+function syncRow_(rowNumber, newIts, newName, expect) {
+  const number = Number(rowNumber);
+  if (!Number.isInteger(number) || number < 2) {
     throw new Error("Invalid sheet row.");
   }
   const sheet = getSheet_();
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
   const index = buildColIdx_(headers);
-  const itsCol = index.its !== undefined ? index.its : index.ITS;
-  const nameCol = index.name !== undefined ? index.name : index.Name;
-  if (itsCol !== undefined) sheet.getRange(Number(rowNumber), itsCol + 1).setValue(String(newIts || ""));
-  if (nameCol !== undefined) sheet.getRange(Number(rowNumber), nameCol + 1).setValue(String(newName || ""));
+  const itsCol = findColumnIndex_(index, ["ITS"]);
+  const nameCol = findColumnIndex_(index, ["Name"]);
+  if (itsCol === -1 || nameCol === -1) {
+    throw new Error("The workload sheet is missing its ITS or Name column.");
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    if (number > sheet.getLastRow()) throw new Error("This row is outside the workload sheet.");
+    checkRowMatches_(sheet, index, number, expect);
+    sheet.getRange(number, itsCol + 1).setValue(String(newIts || ""));
+    sheet.getRange(number, nameCol + 1).setValue(String(newName || ""));
+  } finally {
+    lock.releaseLock();
+  }
   return { success: true };
+}
+
+// The dashboard sends the class, section, subject and book it saw on a row. If the sheet row now holds
+// something else (rows were sorted, inserted or deleted), refuse the write instead of changing the wrong row.
+function checkRowMatches_(sheet, index, rowNumber, expect) {
+  if (!expect || typeof expect !== "object") return;
+  const fields = [
+    ["class", ["Class"]], ["section", ["Section"]],
+    ["subject", ["Subject"]], ["bookName", ["BookName"]]
+  ];
+  const row = sheet.getRange(rowNumber, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+  fields.forEach(function (field) {
+    if (expect[field[0]] === undefined) return;
+    const col = findColumnIndex_(index, field[1]);
+    if (col === -1) return;
+    const actual = String(row[col] || "").trim().toLowerCase();
+    const wanted = String(expect[field[0]] || "").trim().toLowerCase();
+    if (actual !== wanted) {
+      throw new Error("Sheet row " + rowNumber + " has changed since the dashboard loaded " +
+        "(rows may have been sorted or inserted). Reload the page and try again.");
+    }
+  });
 }
 
 function getTeacherPhotos_() {

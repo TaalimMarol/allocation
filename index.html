@@ -827,7 +827,7 @@ body.measuring-final .final-report{padding:0;max-width:none}
   <div class="view" id="view-teacher">
     <div class="split">
       <div class="t-list-panel">
-        <div class="t-list-hdr">All Teachers</div>
+        <div class="t-list-hdr">All Teachers <span class="sdot hidden" id="teacher-sdot" title="Saving to 1449Working"></span></div>
         <input class="t-search" id="teacher-search" type="search"
           placeholder="Search teacher names…" aria-label="Search teacher names"
           oninput="renderTeacherList()">
@@ -1054,6 +1054,59 @@ async function apiFetch(action, options) {
     );
   }
   return response;
+}
+
+// Seconds until the Google ID token expires (it lasts about an hour); 0 when unknown or expired.
+function tokenSecondsLeft() {
+  try {
+    const part = googleToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(part + "===".slice((part.length + 3) % 4)));
+    return Math.max(0, Math.floor(payload.exp - Date.now() / 1000));
+  } catch (_) {
+    return 0;
+  }
+}
+
+function isAuthError(message) {
+  return /sign-in token|not authori[sz]ed|sign-in has expired/i.test(String(message || ""));
+}
+
+// Shows the sign-in screen again without reloading, so the user can sign in and carry on.
+function sessionExpired(message) {
+  googleToken = "";
+  sessionStorage.removeItem("allocation_google_token");
+  document.getElementById("auth-screen").classList.remove("hidden");
+  showAuthError(message || "Your Google sign-in has expired. Sign in again to keep saving changes.");
+}
+
+// Every write goes through here. Apps Script always answers HTTP 200, so success is read from the body.
+async function apiPost(action, payload) {
+  if (tokenSecondsLeft() < 30) {
+    sessionExpired();
+    throw new Error("Your Google sign-in has expired. Please sign in again.");
+  }
+  const response = await apiFetch(action, { method: "POST", body: JSON.stringify(payload || {}) });
+  let result = null;
+  try { result = await response.json(); } catch (_) { result = null; }
+  const error = result && result.error;
+  if (isAuthError(error)) {
+    sessionExpired();
+    throw new Error(error);
+  }
+  if (!response.ok || !result || error || result.success !== true) {
+    throw new Error(error || "The backend did not confirm the change.");
+  }
+  return result;
+}
+
+// Sheet values that identify a 1449Working row, so the backend can refuse a write if rows have moved.
+function rowExpect(row) {
+  return {
+    class: String(row.class || ""),
+    section: String(row.section || ""),
+    subject: String(row.subject || ""),
+    bookName: String(row.bookName || "")
+  };
 }
 
 function startSignIn() {
@@ -1685,18 +1738,19 @@ function renderMasulGrid() {
   const wrap = document.getElementById("masul-grid");
   if (!wrap) return;
 
-  const allocations = allRows.filter((row) => isMasulRow(row) && masulColumnForRow(row));
+  const masulRows = allRows.filter(isMasulRow);
+  const allocations = masulRows.filter((row) => masulIsInGrid(row));
+  const otherRows = masulRows.filter((row) => !masulIsInGrid(row));
 
-  if (!allocations.length) {
+  if (!masulRows.length) {
     wrap.innerHTML = '<div class="masul-empty">No Al-Masʾūl allocations found.</div>';
     return;
   }
 
   const opts = buildOpts();
-  const missing = allocations.filter((row) => /^(?:[1-9]|10|11)$/.test(String(row.class || "").trim()) &&
-    !masulRequirement(row).ok).length;
+  const missing = masulRows.filter((row) => !masulRequirement(row).ok).length;
   const summary = document.getElementById("masul-summary");
-  if (summary) summary.textContent = missing ? `⚠ ${missing} without required book` : "✓ All assigned";
+  if (summary) summary.textContent = missing ? `⚠ ${missing} without required book` : "✓ All teach the required book";
   const columns = ["AM", "BM", "AF", "BF", "CF"];
   const byClass = {};
   allocations.forEach((row) => {
@@ -1755,7 +1809,30 @@ function renderMasulGrid() {
     html += masulCellHtml(byClass[String(classNumber)]?.AM || [], classNumber, "AM", opts);
   });
   html += "</tr></tbody></table></section>";
+  if (otherRows.length) {
+    // Rows whose class/section/gender has no cell in the grids above are listed here rather than hidden.
+    html += `<section class="masul-group masul-group-last">
+      <div class="masul-group-title">Other Al-Masʾūl rows (not in the grids above)</div>
+      <table class="masul-grid"><thead><tr><th>Class</th><th>Section / gender</th><th>Teacher</th></tr></thead><tbody>`;
+    [...otherRows].sort(compareTeacherReportRows).forEach((row) => {
+      const label = [row.section, row.gender].filter(Boolean).join(" ") || "—";
+      html += `<tr><th scope="row">${x(row.class || "—")}</th><td>${x(label)}</td>
+        ${masulCellHtml([row], row.class || "", label, opts)}</tr>`;
+    });
+    html += "</tbody></table></section>";
+  }
   wrap.innerHTML = html;
+}
+
+// Which class/column cells the Al-Masʾūl grids draw; anything else goes to the "Other" table.
+function masulIsInGrid(row) {
+  const classNumber = Number(String(row.class || "").trim());
+  const column = masulColumnForRow(row);
+  if (!column || !/^(?:[1-9]|10|11)$/.test(String(row.class || "").trim())) return false;
+  if (classNumber >= 8) return column === "AM";
+  if (column === "DARSF") return classNumber <= 4;
+  if (column === "CF") return classNumber === 3 || classNumber === 4;
+  return ["AM", "BM", "AF", "BF"].includes(column);
 }
 
 // ================================================================
@@ -2294,19 +2371,14 @@ async function saveTeacherDaera(key) {
   const input = document.getElementById("teacher-daera-input");
   const daera = String(input ? input.value : daeraDraft).trim();
   try {
-    const response = await apiFetch("daera-sync", {
-      method: "POST",
-      body: JSON.stringify({
-        its: teacher.its,
-        rowNumbers: teacher.rows.map((row) => row.rowNumber),
-        daera: daera
-      })
+    await apiPost("daera-sync", {
+      its: teacher.its,
+      rowNumbers: teacher.rows.map((row) => row.rowNumber),
+      daera: daera
     });
-    const result = await response.json();
-    if (!response.ok || !result.success) {
-      throw new Error(result.error || "Daerat could not be updated.");
-    }
     teacher.rows.forEach((row) => { row.ustadDaera = daera; });
+    setProfileDaera(teacher.its, daera);
+    window.cmpChanged();
     editingDaeraKey = null;
     daeraDraft = "";
     renderTeacherDetail(key);
@@ -2319,6 +2391,12 @@ async function saveTeacherDaera(key) {
 
 function normaliseIts(value) {
   return String(value || "").trim().toLowerCase();
+}
+
+// Keeps the loaded Teacher_Profile copy in step after a Daerat save, so reports show the new value.
+function setProfileDaera(its, daera) {
+  const profile = teacherProfileRows.find((row) => normaliseIts(row.its) === normaliseIts(its));
+  if (profile) profile.daera = daera;
 }
 
 function getTeacherDepartments(its) {
@@ -2513,6 +2591,16 @@ function cancelDepartmentEdit() {
   if (key) renderTeacherDetail(key);
 }
 
+async function reloadDepartments() {
+  const refreshed = await apiFetch("departments");
+  const departmentData = await refreshed.json();
+  if (!refreshed.ok || departmentData.error) {
+    throw new Error("Saved, but the department list could not be reloaded: " +
+      (departmentData.error || "unknown error") + ". Reload the page to see it.");
+  }
+  departmentRows = departmentData.rows || [];
+}
+
 async function saveTeacherDepartments() {
   const teacher = teachers[editingDepartmentKey];
   if (!teacher || !teacher.its) {
@@ -2520,20 +2608,8 @@ async function saveTeacherDepartments() {
     return;
   }
   try {
-    const response = await apiFetch("department-sync", {
-      method: "POST",
-      body: JSON.stringify({ its: teacher.its, assignments: departmentDraft })
-    });
-    const result = await response.json();
-    if (!response.ok || !result.success) {
-      throw new Error(result.error || "Department changes could not be saved.");
-    }
-    const refreshed = await apiFetch("departments");
-    const departmentData = await refreshed.json();
-    if (!refreshed.ok || departmentData.error) {
-      throw new Error(departmentData.error || "Saved department data could not be reloaded.");
-    }
-    departmentRows = departmentData.rows || [];
+    await apiPost("department-sync", { its: teacher.its, assignments: departmentDraft });
+    await reloadDepartments();
     const key = editingDepartmentKey;
     editingDepartmentKey = null;
     departmentDraft = [];
@@ -2627,7 +2703,7 @@ function renderDaeraDistribution() {
     if (!daera || !isDaeraSubjectMatch(daera, subject)) return;
     const book = String(row.bookName || "").trim();
     const teacherName = String(row.name || row.its || "Unassigned").trim();
-    const teacherKey = String(row.teacherKey || row.its || teacherName).trim();
+    const teacherKey = String(row.teacherKey || "").trim() || "__unassigned";
     const periods = Number(row.weekly) || 0;
     if (!daewair.has(daera)) {
       daewair.set(daera, { total: 0, books: new Set(), teachers: new Map() });
@@ -2670,10 +2746,12 @@ function renderDaeraDistribution() {
       ${books.length ? `<div class="daera-books">${books.map(x).join(", ")}</div>` : ""}
       <div class="daera-teacher-list">${teachersForDaera.map((teacher) => `
         <div class="daera-teacher">
-          <button type="button" class="daera-teacher-name daera-teacher-link"
+          ${teacher.key === "__unassigned"
+            ? `<span class="daera-teacher-name">${x(teacher.name)}</span>`
+            : `<button type="button" class="daera-teacher-name daera-teacher-link"
             data-teacher-key="${x(teacher.key)}" data-daera-name="${x(root.daera)}">
             ${x(teacher.name)}
-          </button>
+          </button>`}
           <span class="daera-teacher-periods">${teacher.periods}</span>
         </div>`).join("")}
       </div>
@@ -2859,7 +2937,7 @@ function analyticsSubjectGroup(row) {
 function populateAnalyticsFilters() {
   const select = document.getElementById("analytics-book-select");
   if (!select) return;
-  const books = [...new Set(allRows.map((row) => row.bookName).filter(Boolean))]
+  const books = [...new Set(allRows.filter(analyticsSubjectGroup).map((row) => row.bookName).filter(Boolean))]
     .sort((a, b) => a.localeCompare(b));
   const current = select.value || "all";
   select.innerHTML = '<option value="all">All subjects / books</option>' +
@@ -2979,6 +3057,7 @@ function reassignAllocation(rowNum, newKey) {
   if (newKey === oldKey) return;
   const newName = newTeacher.name || newTeacher.its || "Unknown";
   const newIts = newTeacher.its || "";
+  const before = { its: row.its, name: row.name, teacherKey: row.teacherKey };
 
   // Move row in teacher index
   if (teachers[oldKey]) {
@@ -3009,8 +3088,19 @@ function reassignAllocation(rowNum, newKey) {
   renderMasulGrid();
   if (document.getElementById("view-subject").classList.contains("active")) renderSubjectDistribution();
 
-  // Background write to sheet
-  syncToSheet(rowNum, newIts, newName);
+  // Background write to sheet; the change is undone on screen if the sheet is not updated
+  syncToSheet(rowNum, newIts, newName, {
+    expect: rowExpect(row),
+    onFail: () => undoRowChange(row, before, newKey)
+  });
+}
+
+// Puts a row back to its previous teacher after a failed save, unless it has been changed again since.
+function undoRowChange(row, before, expectedKey) {
+  if (row.teacherKey !== expectedKey) return;
+  Object.assign(row, before);
+  refreshOuterViews();
+  if (document.getElementById("view-comparison").classList.contains("active")) window.cmp.show();
 }
 
 function refreshDropdowns() {
@@ -3025,27 +3115,28 @@ function refreshDropdowns() {
 // ================================================================
 //  SYNC
 // ================================================================
-async function syncToSheet(rowNumber, newIts, newName) {
+// Used by every dashboard (including the comparison module). The status dot shown is the one in the
+// view the user is looking at. options.expect identifies the row; options.onFail undoes the change.
+async function syncToSheet(rowNumber, newIts, newName, options) {
+  const opts = options || {};
   pendingSync++;
-  const dot = document.getElementById("sdot");
-  if (dot) { dot.className = "sdot"; dot.classList.remove("hidden"); }
+  const dot = document.querySelector(".view.active .sdot");
+  if (dot) dot.className = "sdot";
 
   try {
-    const r = await apiFetch("sync", {
-      method: "POST",
-      body: JSON.stringify({ rowNumber, newIts, newName }),
-    });
-    const res = await r.json();
+    await apiPost("sync", { rowNumber, newIts, newName, expect: opts.expect });
     pendingSync = Math.max(0, pendingSync - 1);
     if (pendingSync === 0 && dot) {
       dot.className = "sdot ok";
       setTimeout(() => dot.classList.add("hidden"), 2500);
     }
-    if (!res.success && res.error) toast("Sync warning: " + res.error, true);
+    return true;
   } catch (err) {
     pendingSync = Math.max(0, pendingSync - 1);
     if (dot) dot.className = "sdot err";
-    toast("Sync failed: " + err.message, true);
+    if (opts.onFail) opts.onFail();
+    toast("Not saved to the sheet: " + err.message + (opts.onFail ? " The change was undone." : ""), true);
+    return false;
   }
 }
 
@@ -3342,12 +3433,9 @@ async function assignMusanid(index) {
   }
   button.disabled = true;
   try {
-    const response = await apiFetch("musaid-sync", {
-      method: "POST",
-      body: JSON.stringify({ rowNumbers: group.rows.map((row) => row.rowNumber), musaid })
-    });
-    const result = await response.json();
-    if (!response.ok || !result.success) throw new Error(result.error || "Musanid could not be saved.");
+    const expect = {};
+    group.rows.forEach((row) => { expect[row.rowNumber] = rowExpect(row); });
+    await apiPost("musaid-sync", { rowNumbers: group.rows.map((row) => row.rowNumber), musaid, expect });
     group.rows.forEach((row) => { row.musaid = musaid; });
     refreshOuterViews();
     renderMusanid();
@@ -3377,12 +3465,13 @@ function refreshOuterViews() {
 // ================================================================
 //  STATE
 // ================================================================
+// teacherSortOrder, normaliseIts, isMasulRow, getTeacherDepartments and syncToSheet are shared
+// with the dashboards above (same global functions), so they are not repeated in this module.
 let teachers = {};          // 1449 teacher index, plus 1448-only teachers with no rows
 let hist1448 = {};          // teacherKey -> rows assigned to that teacher in 1448 Tafweed
 let activeKey = null;
 let editingDepartmentKey = null;
 let departmentDraft = [];
-let pendingSync = 0;
 
 // ================================================================
 //  AUTH + API
@@ -3446,12 +3535,6 @@ function sumPeriods(rows) {
 // ================================================================
 //  TEACHER LIST
 // ================================================================
-function teacherSortOrder(teacher) {
-  const gender = String(teacher.gender || "").trim().toLowerCase();
-  if (gender === "m" || gender === "male") return 0;
-  if (gender === "f" || gender === "female") return 1;
-  return 2;
-}
 
 function sortedTeachers(search) {
   const needle = String(search || "").trim().toLowerCase();
@@ -3516,9 +3599,6 @@ function selectTeacher(key) {
 // ================================================================
 //  REPORT BUILDING
 // ================================================================
-function normaliseIts(value) {
-  return String(value || "").trim().toLowerCase();
-}
 
 function normaliseText(value) {
   return String(value || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -3528,12 +3608,6 @@ function normaliseIdentity(value) {
   return normaliseText(value).replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-function isMasulRow(row) {
-  return [row.subject, row.bookName].some((value) => {
-    const text = normaliseText(value).replace(/[^a-z0-9]+/g, "");
-    return text === "almasul" || text === "masul" || text.includes("almasul");
-  });
-}
 
 function classKey(row) {
   return [row.class, row.section, row.gender].map((v) => String(v || "").trim().toLowerCase()).join("\u0000");
@@ -3913,6 +3987,7 @@ function moveRow(rowNum, newKey) {
   const row = allRows.find((r) => r.rowNumber === rowNum);
   const newTeacher = teachers[newKey];
   if (!row || !newTeacher || row.teacherKey === newKey) return null;
+  const before = { its: row.its, name: row.name, teacherKey: row.teacherKey };
   const oldTeacher = teachers[row.teacherKey];
   if (oldTeacher) oldTeacher.rows = oldTeacher.rows.filter((r) => r.rowNumber !== rowNum);
   row.its = newTeacher.its || "";
@@ -3921,7 +3996,15 @@ function moveRow(rowNum, newKey) {
   newTeacher.rows.push(row);
   recalcTotals();
   window.cmpChanged();
-  return { rowNumber: rowNum, its: row.its, name: row.name };
+  return { row, before, rowNumber: rowNum, its: row.its, name: row.name, key: newKey };
+}
+
+// Saves one moved row; if the sheet is not updated the row goes back to its previous teacher.
+function saveMovedRow(change) {
+  return syncToSheet(change.rowNumber, change.its, change.name, {
+    expect: rowExpect(change.row),
+    onFail: () => undoRowChange(change.row, change.before, change.key)
+  });
 }
 
 function reassignAllocation(rowNum, newKey) {
@@ -3932,7 +4015,7 @@ function reassignAllocation(rowNum, newKey) {
   }
   renderTeacherList();
   renderCompare();
-  syncToSheet(change.rowNumber, change.its, change.name);
+  saveMovedRow(change);
 }
 
 function revertRow(rowNum) {
@@ -3959,28 +4042,9 @@ async function revertTeacherTo1448() {
   const changes = rows.map((r) => moveRow(r.rowNumber, r.h1448.key)).filter(Boolean);
   renderTeacherList();
   renderCompare();
-  for (const c of changes) await syncToSheet(c.rowNumber, c.its, c.name);
+  for (const c of changes) await saveMovedRow(c);
 }
 
-async function syncToSheet(rowNumber, newIts, newName) {
-  pendingSync++;
-  const dot = document.getElementById("cmp-sdot");
-  dot.className = "sdot";
-  try {
-    const r = await apiFetch("sync", { method: "POST", body: JSON.stringify({ rowNumber, newIts, newName }) });
-    const res = await r.json();
-    pendingSync = Math.max(0, pendingSync - 1);
-    if (pendingSync === 0) {
-      dot.className = "sdot ok";
-      setTimeout(() => dot.classList.add("hidden"), 2500);
-    }
-    if (!res.success && res.error) toast("Sync warning: " + res.error, true);
-  } catch (err) {
-    pendingSync = Math.max(0, pendingSync - 1);
-    dot.className = "sdot err";
-    toast("Sync failed: " + err.message, true);
-  }
-}
 
 // ================================================================
 //  EDITING: DAERAT
@@ -3991,8 +4055,9 @@ async function saveTeacherDaera(key) {
     toast("A teacher ITS is required to update Daerat.", true);
     return;
   }
-  if (!teacher.rows.length) {
-    toast("This teacher has no 1449 rows to carry a Daerat.", true);
+  const inProfile = teacherProfileRows.some((p) => normaliseIts(p.its) === normaliseIts(teacher.its));
+  if (!teacher.rows.length && !inProfile) {
+    toast("This teacher has no 1449 rows or Teacher_Profile row to carry a Daerat.", true);
     return;
   }
   const input = document.getElementById("daera-input");
@@ -4000,13 +4065,9 @@ async function saveTeacherDaera(key) {
   const existing = new Set(teacher.rows.map((r) => String(r.ustadDaera || "").trim()).filter(Boolean));
   if (!daera && existing.size > 1 && !confirm("This will clear all Daerat values for this teacher. Continue?")) return;
   try {
-    const response = await apiFetch("daera-sync", {
-      method: "POST",
-      body: JSON.stringify({ its: teacher.its, rowNumbers: teacher.rows.map((r) => r.rowNumber), daera })
-    });
-    const result = await response.json();
-    if (!response.ok || !result.success) throw new Error(result.error || "Daerat could not be updated.");
+    await apiPost("daera-sync", { its: teacher.its, rowNumbers: teacher.rows.map((r) => r.rowNumber), daera });
     teacher.rows.forEach((r) => { r.ustadDaera = daera; });
+    setProfileDaera(teacher.its, daera);
     window.cmpChanged();
     renderCompare();
     toast("Daerat updated.");
@@ -4018,27 +4079,6 @@ async function saveTeacherDaera(key) {
 // ================================================================
 //  EDITING: DEPARTMENTS
 // ================================================================
-function getTeacherDepartments(its) {
-  const seen = new Set();
-  return departmentRows
-    .filter((row) => normaliseIts(row.its) === normaliseIts(its))
-    .filter((row) => row.department || row.departmentAr || row.designation ||
-      row.responsibility || row.deptResponsibilitiesMaster)
-    .filter((row) => {
-      const k = [row.department, row.departmentAr, row.designation, row.responsibility, row.deptResponsibilitiesMaster]
-        .map((v) => String(v || "").trim()).join("\u0000");
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    })
-    .map((row) => ({
-      department: String(row.department || ""),
-      departmentAr: String(row.departmentAr || ""),
-      designation: String(row.designation || ""),
-      responsibility: String(row.responsibility || ""),
-      deptResponsibilitiesMaster: String(row.deptResponsibilitiesMaster || "")
-    }));
-}
 
 function emptyDepartment() {
   return { department: "", departmentAr: "", designation: "", responsibility: "", deptResponsibilitiesMaster: "" };
@@ -4135,18 +4175,8 @@ async function saveTeacherDepartments() {
     return;
   }
   try {
-    const response = await apiFetch("department-sync", {
-      method: "POST",
-      body: JSON.stringify({ its: teacher.its, assignments: departmentDraft })
-    });
-    const result = await response.json();
-    if (!response.ok || !result.success) throw new Error(result.error || "Department changes could not be saved.");
-    const refreshed = await apiFetch("departments");
-    const departmentData = await refreshed.json();
-    if (!refreshed.ok || departmentData.error) {
-      throw new Error(departmentData.error || "Saved department data could not be reloaded.");
-    }
-    departmentRows = departmentData.rows || [];
+    await apiPost("department-sync", { its: teacher.its, assignments: departmentDraft });
+    await reloadDepartments();
     editingDepartmentKey = null;
     departmentDraft = [];
     renderCompare();

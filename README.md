@@ -158,7 +158,7 @@ with system fonts as fallbacks.
   section `حصـص الإدارات`; its periods are included in the top total. No
   `1449Working` row is excluded any more, so department periods can live in
   this tab only.
-- **Daerat Distribution** detects every non-empty `Ustad_Daera` value from the
+- **DAWAIR Distribution** (Daerat) detects every non-empty `Ustad_Daera` value from the
   configured `1449Working` tab, groups those values into columns, and lists
   every teacher with a Daera assignment using the 1449 weekly period values.
   Teacher Workload uses the same field to identify Daera rows and periods.
@@ -170,8 +170,9 @@ with system fonts as fallbacks.
   contain HTML. Department details can be edited from a teacher's workload
   header, with English and Arabic department names available in both name
   pickers.
-- **Teacher Daerat** can be edited from the teacher workload header. The
-  change applies to that teacher's allocation rows in `1449Working`; workload
+- **Teacher Daerat** can be edited from the teacher workload header or the
+  comparison report. It is saved to the teacher's `Teacher_Profile` row (when
+  they have one) and to their own `1449Working` rows, so clearing it sticks; workload
   highlighting and Daerat periods are recalculated only for rows where the
   normalized subject matches the Daerat name.
 - **Subject Distribution** shows a cross-campus matrix filtered by subject and
@@ -183,8 +184,10 @@ with system fonts as fallbacks.
 - **Photos** are served as small Drive thumbnails, cached server-side for six
   hours and in the browser (IndexedDB), so repeat visits show them instantly
   while a background refresh updates them. Redeploy `Code.gs` after changing it.
-- **Al-Masʾūl** lays out the first 55 matching weekly periods in an 11-row by
-  5-column grid. Each populated period shows the assigned teacher and provides
+- **Al-Masʾūl** shows grids per class group (AM/BM/AF/BF, CF for classes 3–4,
+  DARSF for classes 1–4, AM for classes 8–11). Any Al-Masʾūl row that has no
+  cell in those grids is listed in an "Other Al-Masʾūl rows" table instead of
+  being hidden, and the summary counts every row. Each populated period shows the assigned teacher and provides
   the same inline teacher reassignment control used elsewhere in the dashboard.
   Each period also shows a check: male Al-Masʾūl teachers must teach Qasaid
   Muntakhabat or Silk Jawhar, and female teachers the Fiqh book with the most
@@ -235,12 +238,22 @@ Changes update every view immediately.
 
 - `Code.gs` returns every non-empty `1449Working` row, including rows without a
   teacher; nothing is filtered by subject.
-- Actions: `me`, `data`, `data-compare`, `photos`, `departments`, `sync`,
-  `department-sync` and `musaid-sync` (writes the `Musaid`/`Musanid` column).
+- Actions: `me`, `data`, `photos`, `departments`, `sync`, `department-sync`,
+  `daera-sync` and `musaid-sync` (writes the `Musaid`/`Musanid` column).
+- Writes are safe against a reordered sheet: `sync` and `musaid-sync` receive the
+  class, section, subject and book the dashboard saw on each row, and refuse to
+  write if the sheet row no longer matches (reload the page if that happens).
+  Writes also take a script lock so two editors cannot interleave.
+- Apps Script always answers HTTP 200, so the dashboard reads success from the
+  response body. A change that is not confirmed is undone on screen with a
+  "Not saved" message. When the Google sign-in (about an hour) expires, the
+  sign-in screen comes back instead of edits silently failing.
 - The sheet should have a `BookName_AR` column for Arabic book names.
 - Gender and Daera are read from `Teacher_Profile` (`Gender`, `Daera` columns) and
   override the same columns in `1449Working` when filled. Saving a Daera
-  (`daera-sync`) writes to the teacher's `Teacher_Profile` row.
+  (`daera-sync`) writes to the teacher's `Teacher_Profile` row and their
+  `1449Working` rows; a teacher missing from `Teacher_Profile` is saved to the
+  rows only.
 - After any `Code.gs` change, deploy a new Web app version.
 - Arabic typography: `حصـص` and `التخصـص` are written with a tatweel between
   the two ص so the font renders them correctly. Brackets stay inside the Arabic
@@ -255,4 +268,4 @@ Changes update every view immediately.
 
 ### AI Insights
 
-The **?? AI Insights** tab runs a rule-based analysis over the live data (1448 vs 1449 teachers): headline continuity numbers, workload gainers/losers and overload changes, subject churn, Al-Masul compliance, teacher fragmentation, and the effect of reassignments made in the current session, with plain-language comments. It runs entirely in the browser; report can be downloaded or printed. Click **Run analysis** again after changing allocations.
+The **🤖 AI Insights** tab runs a rule-based analysis over the live data (1448 vs 1449 teachers): headline continuity numbers, workload gainers/losers and overload changes, subject churn, Al-Masul compliance, teacher fragmentation, and the effect of reassignments made in the current session, with plain-language comments. It runs entirely in the browser; report can be downloaded or printed. Click **Run analysis** again after changing allocations.
